@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Live Stream Monitor & Multi-Channel Stereo dBFS/LUFS Meter (v10)</title>
+<title>Live Stream Monitor & Multi-Channel Stereo dBFS/LUFS Meter (v10.1)</title>
 <style>
   :root {
     --bg: #0d1117;
@@ -297,7 +297,6 @@
     color: #fff;
   }
 
-  /* Maximizer Gain Reduction Meter */
   .gr-wrap {
     display: flex;
     align-items: center;
@@ -625,13 +624,13 @@
     </div>
 
     <div>
-      <span class="routing-label">Audio Output Routing (เลือกอุปกรณ์ & คู่ช่อง Output 1/2 - 9/10)</span>
+      <span class="routing-label">Audio Output Routing (เลือกอุปกรณ์ & คู่ช่อง Output)</span>
       <div class="output-grid">
         <select id="outputSelect">
           <option value="off">ปิดการส่งเสียงออก (Mute)</option>
           <option value="default">System Default Output</option>
         </select>
-        <select id="outputPairSelect" title="เลือกคู่ช่อง Output บน Traktor Audio 10">
+        <select id="outputPairSelect" title="เลือกคู่ช่อง Output">
           <option value="0">Out 1 / 2 (Ch A)</option>
           <option value="2">Out 3 / 4 (Ch B)</option>
           <option value="4">Out 5 / 6 (Ch C)</option>
@@ -666,7 +665,7 @@
   </div>
 
   <div class="footer-note">
-    <span>ตั้งค่า Audio MIDI Setup เป็น 10ch เพื่อใช้ Out 1/2 - 9/10</span>
+    <span id="deviceChInfo">รองรับ Input/Output สูงสุดตามฮาร์ดแวร์และเบราว์เซอร์</span>
     <span id="wakeStatus">Screen Lock: Normal</span>
   </div>
 </div>
@@ -684,7 +683,6 @@
   let hpf2L = null, hpf2R = null;
   let postFilterMerger = null;
 
-  // Maximizer Nodes
   let maxBoostNode = null;
   let limiterNode = null;
   let ceilingGainNode = null;
@@ -694,15 +692,14 @@
   let recorderNode = null;
   let muteGain = null;
 
-  // Multi-Channel Output Nodes (10ch support for Traktor Audio 10)
   let multiOutMerger = null;
   let streamDestNode = null;
+  let activeOutChannels = 2;
 
   let isRunning = false;
   let rafId = null;
   let wakeLock = null;
 
-  // DSP State
   let gainDb = 0;
   let lowCutFreq = 0;
   let lowCutSlope = 12;
@@ -714,14 +711,12 @@
   let selectedOutPair = 0;
   let isDualMonoActive = false;
 
-  // Metering State
   let maxL = -Infinity;
   let maxR = -Infinity;
   let shortTermHistory = [];
   let integratedPowers = [];
   let lastShortUpdate = 0;
 
-  // Recording State
   let bitDepth = 16;
   let isRecording = false;
   let recBuffersL = [];
@@ -731,7 +726,6 @@
   let recStartTime = 0;
   let downloadUrl = null;
 
-  // DOM Elements
   const btnMonitor = document.getElementById('btnMonitor');
   const clipBadge = document.getElementById('clipBadge');
   const lMaxEl = document.getElementById('lMax');
@@ -766,6 +760,7 @@
   const recStateText = document.getElementById('recStateText');
   const recTimer = document.getElementById('recTimer');
   const btnDownload = document.getElementById('btnDownload');
+  const deviceChInfo = document.getElementById('deviceChInfo');
   const wakeStatus = document.getElementById('wakeStatus');
 
   function fmtDb(val) {
@@ -773,7 +768,6 @@
     return val.toFixed(1);
   }
 
-  // Scan Output Devices
   async function populateOutputDevices() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
     try {
@@ -819,11 +813,12 @@
     } catch (_) {}
 
     const maxCh = multiOutMerger.numberOfInputs;
-    const outL = selectedOutPair;
-    const outR = selectedOutPair + 1;
+    // Fallback to Out 1/2 if selected channel pair exceeds hardware/browser limit
+    const outL = selectedOutPair < maxCh ? selectedOutPair : 0;
+    const outR = (outL + 1) < maxCh ? (outL + 1) : 0;
 
-    if (outL < maxCh) postMaxSplitter.connect(multiOutMerger, 0, outL);
-    if (outR < maxCh) postMaxSplitter.connect(multiOutMerger, 1, outR);
+    postMaxSplitter.connect(multiOutMerger, 0, outL);
+    postMaxSplitter.connect(multiOutMerger, 1, outR);
   }
 
   async function applyOutputRouting() {
@@ -844,19 +839,21 @@
       try {
         await monitorAudioEl.setSinkId(targetId);
       } catch (err) {
-        alert('เบราว์เซอร์นี้ไม่รองรับการเปลี่ยน Output Device แยกต่างหาก (แนะนำ Chrome บน macOS): ' + err.message);
+        alert('เบราว์เซอร์นี้ไม่รองรับการเปลี่ยน Output Device แยกต่างหาก: ' + err.message);
       }
     }
     try {
       await monitorAudioEl.play();
       const devName = outputSelect.options[outputSelect.selectedIndex].text;
-      outStatusText.textContent = `● กำลังส่งเสียงออก: ${devName} [${pairLabel}]`;
+      const actualNote = (selectedOutPair + 2 > activeOutChannels)
+        ? ` (ฮาร์ดแวร์รองรับ ${activeOutChannels}ch -> ออก Out 1/2)`
+        : ` [${pairLabel}]`;
+      outStatusText.textContent = `● กำลังส่งเสียงออก: ${devName}${actualNote}`;
     } catch (e) {
       outStatusText.textContent = 'ไม่สามารถส่งเสียงออกได้: ' + e.message;
     }
   }
 
-  // Monitor Mode & Wake Lock
   btnMonitor.addEventListener('click', async () => {
     document.body.classList.toggle('monitor-mode');
     const active = document.body.classList.contains('monitor-mode');
@@ -877,7 +874,6 @@
     }
   });
 
-  // Input Gain
   gainSlider.addEventListener('input', () => {
     gainDb = parseFloat(gainSlider.value);
     const sign = gainDb >= 0 ? '+' : '';
@@ -892,7 +888,6 @@
     gainSlider.dispatchEvent(new Event('input'));
   });
 
-  // Low-Cut Filter
   document.getElementById('lcFreqGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('.chip-btn');
     if (!btn) return;
@@ -947,7 +942,6 @@
     }
   }
 
-  // Maximizer Controls
   document.getElementById('maxPowerGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('.chip-btn');
     if (!btn) return;
@@ -979,15 +973,12 @@
 
   function updateMaximizerParams() {
     if (!audioCtx || !maxBoostNode || !limiterNode || !ceilingGainNode) return;
-    // Boost pushes signal into the brickwall limiter
     maxBoostNode.gain.setTargetAtTime(Math.pow(10, maxBoostDb / 20), audioCtx.currentTime, 0.015);
-    // Brickwall Limiter settings
     limiterNode.threshold.setTargetAtTime(maxCeilingDb, audioCtx.currentTime, 0.015);
     limiterNode.knee.setTargetAtTime(0, audioCtx.currentTime, 0.015);
     limiterNode.ratio.setTargetAtTime(20, audioCtx.currentTime, 0.015);
     limiterNode.attack.setTargetAtTime(0.001, audioCtx.currentTime, 0.015);
     limiterNode.release.setTargetAtTime(0.06, audioCtx.currentTime, 0.015);
-    // Safety trim to prevent inter-sample peaks exceeding ceiling
     ceilingGainNode.gain.setTargetAtTime(Math.pow(10, -0.1 / 20), audioCtx.currentTime, 0.015);
   }
 
@@ -1013,7 +1004,6 @@
     }
   }
 
-  // Input Routing
   channelSelect.addEventListener('change', () => {
     selectedPair = channelSelect.value;
     if (selectedPair === 'default') {
@@ -1050,7 +1040,6 @@
     preMerger.connect(gainNode);
   }
 
-  // Start / Stop Audio Engine
   btnStart.addEventListener('click', async () => {
     if (isRunning) {
       stopAudio();
@@ -1073,17 +1062,20 @@
       audioCtx = new AudioContextClass();
       await audioCtx.resume();
 
-      // Configure destination for up to 10 channels (Traktor Audio 10)
-      const maxDestCh = Math.min(10, audioCtx.destination.maxChannelCount || 2);
-      if (maxDestCh >= 2) {
-        audioCtx.destination.channelCount = maxDestCh;
+      // Safely clamp destination channelCount to hardware/browser maxChannelCount (fixes 1..8 limit on iOS/Chrome)
+      const hwMaxOut = audioCtx.destination.maxChannelCount || 2;
+      activeOutChannels = Math.max(2, Math.min(10, hwMaxOut));
+      try {
+        audioCtx.destination.channelCount = activeOutChannels;
         audioCtx.destination.channelCountMode = 'explicit';
         audioCtx.destination.channelInterpretation = 'discrete';
-      }
+      } catch (_) {}
 
       sourceNode = audioCtx.createMediaStreamSource(mediaStream);
       const trackSettings = mediaStream.getAudioTracks()[0].getSettings();
-      const chCount = Math.max(2, trackSettings.channelCount || sourceNode.channelCount || 2);
+      const chCount = Math.max(2, Math.min(32, trackSettings.channelCount || sourceNode.channelCount || 2));
+
+      deviceChInfo.textContent = `ตรวจพบสัญญาณ: In ${chCount}ch / Out ${activeOutChannels}ch`;
 
       splitterNode = audioCtx.createChannelSplitter(chCount);
       sourceNode.connect(splitterNode);
@@ -1110,13 +1102,15 @@
       postMaxSplitter.connect(analyserL, 0);
       postMaxSplitter.connect(analyserR, 1);
 
-      // Multi-channel output routing (10 channels)
-      const outChannels = Math.max(10, maxDestCh);
-      multiOutMerger = audioCtx.createChannelMerger(outChannels);
+      // Safe Multi-channel output routing clamped to browser-supported channel range
+      multiOutMerger = audioCtx.createChannelMerger(activeOutChannels);
       streamDestNode = audioCtx.createMediaStreamDestination();
-      streamDestNode.channelCount = outChannels;
-      streamDestNode.channelCountMode = 'explicit';
-      streamDestNode.channelInterpretation = 'discrete';
+      try {
+        const destMax = streamDestNode.maxChannelCount || activeOutChannels;
+        streamDestNode.channelCount = Math.min(activeOutChannels, destMax);
+        streamDestNode.channelCountMode = 'explicit';
+        streamDestNode.channelInterpretation = 'discrete';
+      } catch (_) {}
       multiOutMerger.connect(streamDestNode);
 
       // Stereo WAV Recorder Node
@@ -1241,9 +1235,8 @@
     lBar.style.width = `${pctL}%`;
     rBar.style.width = `${pctR}%`;
 
-    // Maximizer Gain Reduction readout
     if (maxEnabled && limiterNode) {
-      const gr = limiterNode.reduction || 0; // negative dB value
+      const gr = limiterNode.reduction || 0;
       const grAbs = Math.abs(gr);
       const grPct = Math.min(100, (grAbs / 12) * 100);
       grBar.style.width = `${grPct}%`;
@@ -1289,7 +1282,6 @@
     rafId = requestAnimationFrame(renderLoop);
   }
 
-  // WAV Bit Depth
   document.getElementById('bitDepthGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('.chip-btn');
     if (!btn || isRecording) return;
@@ -1299,7 +1291,6 @@
     btnRec.textContent = `บันทึกเสียง Stereo (WAV ${bitDepth}-bit)`;
   });
 
-  // WAV Recorder
   btnRec.addEventListener('click', () => {
     if (!isRunning) {
       alert('กรุณากด "เริ่มวัดเสียง (Start)" ก่อนบันทึกเสียงครับ');
